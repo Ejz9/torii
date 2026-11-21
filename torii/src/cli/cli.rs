@@ -30,6 +30,8 @@ pub struct BansArgs {
     pub remove: Vec<IpPrefix>,
     #[arg(short = 'l', long = "list", default_missing_value = "both")]
     pub list: Option<IpFilter>,
+    #[arg(short = 's', long = "source", default_value = "both")]
+    pub source: BanSource,
 }
 
 #[derive(clap::ValueEnum, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -38,6 +40,14 @@ pub enum IpFilter {
     V4,
     V6,
     Both,
+}
+
+#[derive(clap::ValueEnum, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum BanSource {
+    Both,
+    Manual,
+    Dynamic,
 }
 
 #[derive(clap::Args, Clone, serde::Serialize, serde::Deserialize)]

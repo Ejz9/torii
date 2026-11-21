@@ -296,9 +296,12 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Bans(bans_args) => {
             if let Some(filter) = bans_args.list {
-                send_socket_message(SocketMessage::ListBans(filter))
-                    .await
-                    .context("FATAL: Daemon failed to retrieve ban list")?;
+                send_socket_message(SocketMessage::ListBans {
+                    filter,
+                    source: bans_args.source,
+                })
+                .await
+                .context("FATAL: Daemon failed to retrieve ban list")?;
             } else {
                 send_socket_message(SocketMessage::UpdateBans(bans_args))
                     .await

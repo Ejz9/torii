@@ -15,7 +15,7 @@ use tracing::{error, info};
 
 use crate::{
     cli::{
-        cli::{BansArgs, IpFilter, TunnelArgs},
+        cli::{BanSource, BansArgs, IpFilter, TunnelArgs},
         config::{ActiveState, ToriiConfig},
     },
     ebpf::{
@@ -131,7 +131,7 @@ pub async fn listener(
                             let _ = hashira_tx.try_send(EbpfEntry::DeleteIpv4(v4.addr));
                         }
                         IpPrefix::V6(v6) if v6.prefix_len == 128 => {
-                            let _ = hashira_tx.try_send(EbpfEntry::InsertIpv6Addr(v6.addr));
+                            let _ = hashira_tx.try_send(EbpfEntry::DeleteIpv6Addr(v6.addr));
                         }
                         _ => {}
                     }
@@ -157,13 +157,42 @@ pub async fn listener(
                     }
                 }
             }
-            SocketMessage::ListBans(filter) => {
-                match get_ofuda_list(&filter, &state.config.kekkai_path).await {
-                    Ok(bans) => send_message(&mut stream, SocketResponse::ListBans(bans)).await,
-                    Err(e) => {
-                        send_message(&mut stream, SocketResponse::FatalError(e.to_string())).await
+            SocketMessage::ListBans { filter, source } => {
+                let mut errors = Vec::new();
+                let manual = if source != BanSource::Dynamic {
+                    match get_ofuda_list(&filter, &state.config.kekkai_path).await {
+                        Ok(bans) => Some(bans),
+                        Err(e) => {
+                            errors.push(format!("Failed to retrieve manual bans: {e}"));
+                            None
+                        }
                     }
+                } else {
+                    None
+                };
+                let dynamic = if source != BanSource::Manual {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    if let Err(e) = hashira_tx.send(EbpfEntry::GetBans(filter, tx)).await {
+                        errors.push(format!("Failed to query Hashira worker: {e}"));
+                        None
+                    } else {
+                        match rx.await {
+                            Ok(bans) => Some(bans),
+                            Err(e) => {
+                                errors
+                                    .push(format!("Hashira worker dropped response channel: {e}"));
+                                None
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+                if !errors.is_empty() {
+                    send_message(&mut stream, SocketResponse::FatalError(errors.join("; "))).await;
+                    continue;
                 }
+                send_message(&mut stream, SocketResponse::ListBans { manual, dynamic }).await;
             }
             SocketMessage::ReloadMihari => {
                 if let Some(mihari_notify) = &mihari_notify {
@@ -217,7 +246,7 @@ pub async fn listener(
 pub enum SocketMessage {
     ReloadConfig(ToriiConfig),
     UpdateBans(BansArgs),
-    ListBans(IpFilter),
+    ListBans { filter: IpFilter, source: BanSource },
     ReloadMihari,
     TunnelInit(TunnelArgs),
 }
@@ -227,7 +256,10 @@ pub enum SocketResponse {
     Success,
     PartialSuccess(Vec<String>),
     FatalError(String),
-    ListBans(Vec<IpPrefix>),
+    ListBans {
+        manual: Option<Vec<IpPrefix>>,
+        dynamic: Option<Vec<IpPrefix>>,
+    },
     TunnelCommand(String),
 }
 
@@ -272,13 +304,25 @@ pub async fn send_socket_message(message: SocketMessage) -> Result<(), Error> {
             "Partial success: The following issues occurred:\n - {}",
             errors.join("\n - ")
         ))),
-        SocketResponse::ListBans(bans) => {
-            if bans.is_empty() {
-                println!("There are no active bans");
-            } else {
-                println!("Active Bans:");
-                for ban in &bans {
-                    println!("- {ban}");
+        SocketResponse::ListBans { manual, dynamic } => {
+            if let Some(manual) = manual {
+                if manual.is_empty() {
+                    println!("There are no active manual bans.");
+                } else {
+                    println!("Manual Bans (Ofuda):");
+                    for ban in &manual {
+                        println!("- {ban}");
+                    }
+                }
+            }
+            if let Some(dynamic) = dynamic {
+                if dynamic.is_empty() {
+                    println!("There are no active dynamic bans.");
+                } else {
+                    println!("Dynamic Bans (Hashira):");
+                    for ban in &dynamic {
+                        println!("- {ban}");
+                    }
                 }
             }
             Ok(())
