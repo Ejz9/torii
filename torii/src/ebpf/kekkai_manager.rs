@@ -552,8 +552,14 @@ async fn init_ebpf(iface: &str) -> anyhow::Result<aya::Ebpf> {
         .context("FATAL: Failed to find named program inside the compiled eBPF ELF file")?
         .try_into()?;
     program.load()?;
-    program.attach(iface, XdpMode::Driver)
-        .context("failed to attach the XDP program with default mode - try changing XdpMode::default() to XdpMode::Skb")?;
+    if let Err(e) = program.attach(iface, XdpMode::Driver) {
+        warn!(
+            "Native XDP driver mode not supported on {iface}: {e}. Falling back to generic SKB mode..."
+        );
+        program
+            .attach(iface, XdpMode::Skb)
+            .context("Failed to attach XDP in SKB mode")?;
+    }
 
     log::info!("Kekkai eBPF successfully attached to {}", iface);
     Ok(ebpf)

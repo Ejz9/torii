@@ -50,11 +50,11 @@ const DEFAULT_CONFIG_STRING: &str = r#"
 # Determines if the proxy opts for wildcard certificates or individual certificates
 default_certificate_mode_wildcard = false
 # Paths an IP will be blocked for accessing
-forbidden_paths: ["../", "%2e%2e", "/.env", "/cgi-bin/", "${"]
+forbidden_paths = ["../", "%2e%2e", "/.env", "${"]
 # The number of malicious requests before the kernel drops the IP at the NIC
 ebpf_strike_threshold = 10
 # The number of request allowed in one second before striking an IP
-ebpf_velocity_threshhold = 150
+ebpf_velocity_threshold = 150
 # How long (in seconds) the offending IP remains locked out
 ebpf_lockout_duration_secs = 300
 # IPs that cannot be added to the eBPF maps

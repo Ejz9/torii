@@ -5,7 +5,12 @@ use crate::ebpf::kekkai_manager::IpPrefix;
 #[derive(clap::Parser)]
 #[clap(author, version, about, long_about = None)]
 pub struct Cli {
-    #[arg(short = 'c', long = "config", default_value = "/etc/torii/config.toml")]
+    #[arg(
+        short = 'c',
+        long = "config",
+        global = true,
+        default_value = "/etc/torii/config.toml"
+    )]
     pub config: String,
 
     #[command(subcommand)]

@@ -231,7 +231,7 @@ impl PolicyEngine {
             return;
         }
         self.velocity_tracker.insert(event.ip_addr(), request_count);
-        if request_count > security_config.ebpf_velocity_threshhold as u32 {
+        if request_count > security_config.ebpf_velocity_threshold as u32 {
             strikes += security_config.ebpf_strike_threshold as u32;
         }
 
