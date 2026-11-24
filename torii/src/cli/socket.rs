@@ -42,8 +42,8 @@ pub async fn listener(
     mihari_notify: Option<Arc<tokio::sync::Notify>>,
     cancel_token: CancellationToken,
 ) -> anyhow::Result<()> {
-    std::fs::remove_file("/tmp/torii.sock").ok();
-    let Ok(listener) = UnixListener::bind("/tmp/torii.sock") else {
+    std::fs::remove_file("/run/torii/torii.sock").ok();
+    let Ok(listener) = UnixListener::bind("/run/torii/torii.sock") else {
         error!("FATAL: Failed to create config socket, does it already exist?");
         std::process::exit(1)
     };
@@ -266,7 +266,7 @@ pub enum SocketResponse {
 pub async fn send_socket_message(message: SocketMessage) -> Result<(), Error> {
     let bytes = postcard::to_allocvec(&message)
         .map_err(|e| Error::InvalidCustomSetup(format!("FATAL: Failed to serialize: {e}")))?;
-    let mut stream = UnixStream::connect("/tmp/torii.sock").await.map_err(|e| {
+    let mut stream = UnixStream::connect("/run/torii/torii.sock").await.map_err(|e| {
         Error::InvalidCustomSetup(format!(
             "FATAL: Failed to connect to socket is daemon running? {e}"
         ))
