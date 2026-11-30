@@ -58,11 +58,25 @@ pub async fn serve(
 
         tokio::spawn(async move {
             if !active.sidecar_routes.is_empty() {
-                let mut peek_buf = [0u8; 1024];
-                let ch_bytes = match tokio::time::timeout(
-                    Duration::from_secs(5),
-                    tcp_stream.peek(&mut peek_buf),
-                )
+                let mut peek_buf = [0u8; 4096];
+                let ch_bytes = match tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let n = tcp_stream.peek(&mut peek_buf).await?;
+                        if n == 0 || n >= peek_buf.len() {
+                            return Ok::<usize, std::io::Error>(n);
+                        }
+                        if n >= 5 && peek_buf[0] == 0x16 {
+                            let record_len =
+                                5 + u16::from_be_bytes([peek_buf[3], peek_buf[4]]) as usize;
+                            if n >= record_len.min(peek_buf.len()) {
+                                return Ok(n);
+                            }
+                        } else if n >= 5 {
+                            return Ok(n);
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
                 .await
                 {
                     Ok(Ok(ch_bytes)) => ch_bytes,

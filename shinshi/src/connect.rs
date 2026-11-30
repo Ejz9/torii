@@ -22,6 +22,7 @@ pub async fn connect_gateway(init: &SidecarInit) -> anyhow::Result<quinn::Connec
     let quinn_crypto = QuicClientConfig::try_from(rustls_config)?;
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(10_000));
     let mut client_config = quinn::ClientConfig::new(Arc::new(quinn_crypto));
     client_config.transport_config(Arc::new(transport));
     let mut endpoint = quinn::Endpoint::client(SocketAddr::from(([0; 16], 0)))

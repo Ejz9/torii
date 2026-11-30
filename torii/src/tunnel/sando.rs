@@ -65,6 +65,7 @@ pub async fn listener(
     let transport_config =
         Arc::get_mut(&mut server_config.transport).expect("transport config should be unique");
     transport_config.keep_alive_interval(Some(Duration::from_secs(10)));
+    transport_config.max_concurrent_bidi_streams(quinn::VarInt::from_u32(10_000));
     let mut addr = SocketAddr::new(state.config.host, state.config.quic_event_port);
     if addr.is_ipv6() && std::net::UdpSocket::bind(addr).is_err() {
         warn!("IPv6 UDP unsupported by kernel, falling back to 0.0.0.0");
