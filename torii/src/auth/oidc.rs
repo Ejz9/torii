@@ -160,13 +160,14 @@ pub async fn auth_callback(
             }
         }
 
+        let exp_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(valid_claims.exp);
         let mut builder = biscuit!(
             r#"
             user({sub});
             check if time($time), $time <= {exp};
             "#,
             sub = valid_claims.sub,
-            exp = valid_claims.exp as i64,
+            exp = exp_time,
         );
         if let Some(groups) = &valid_claims.groups {
             for group in groups {
