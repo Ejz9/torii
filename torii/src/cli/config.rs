@@ -288,7 +288,10 @@ pub struct SecurityConfig {
     pub ebpf_velocity_threshold: u64,
     #[serde(default = "ebpf_lockout_duration_secs")]
     pub ebpf_lockout_duration_secs: u64,
-    #[serde(default = "default_exclusions")]
+    #[serde(
+        default = "default_exclusions",
+        deserialize_with = "deserialize_ip_prefixes"
+    )]
     pub exclusions: Vec<IpPrefix>,
     #[serde(skip)]
     pub path_matcher: Option<Arc<AhoCorasick>>,
@@ -334,6 +337,20 @@ const LOCALHOST_V6: IpPrefix = IpPrefix::V6(Ipv6Prefix {
 });
 fn default_exclusions() -> Vec<IpPrefix> {
     vec![LOCALHOST_V4, LOCALHOST_V6]
+}
+
+fn deserialize_ip_prefixes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<IpPrefix>, D::Error> {
+    if deserializer.is_human_readable() {
+        let items = Vec::<String>::deserialize(deserializer)?;
+        items
+            .into_iter()
+            .map(|s| s.parse::<IpPrefix>().map_err(serde::de::Error::custom))
+            .collect()
+    } else {
+        Vec::<IpPrefix>::deserialize(deserializer)
+    }
 }
 
 pub enum DomainTier {
@@ -413,6 +430,7 @@ mod tests {
             [security]
             default_certificate_mode_wildcard = false
             ebpf_strike_threshold = 10
+            exclusions = ["192.168.0.0/16", "10.0.0.0/8", "::1"]
         "#;
         let res: Result<ToriiConfig, _> = toml::from_str(toml_str);
         assert!(res.is_ok(), "Expected valid TOML to parse successfully");

@@ -11,7 +11,9 @@ use zerocopy::FromBytes;
 use crate::{
     cli::config::ActiveState,
     ebpf::{
-        kekkai_manager::{Ipv4Prefix, Ipv6Prefix, load_sets_from_disk, save_sets_to_disk},
+        kekkai_manager::{
+            IpPrefix, Ipv4Prefix, Ipv6Prefix, load_sets_from_disk, save_sets_to_disk,
+        },
         mihari::crowdsec::CrowdSecProvider,
     },
     error::Error,
@@ -108,10 +110,16 @@ pub async fn run(
         };
 
         let exclusions = &dynamic_config.load().security.exclusions;
-        incoming_ipv4_entries
-            .retain(|entry| !exclusions.iter().any(|prefix| prefix.contains(&entry.ip())));
-        incoming_ipv6_entries
-            .retain(|entry| !exclusions.iter().any(|prefix| prefix.contains(&entry.ip())));
+        incoming_ipv4_entries.retain(|entry| {
+            !exclusions
+                .iter()
+                .any(|prefix| prefix.overlaps(&IpPrefix::V4(*entry)))
+        });
+        incoming_ipv6_entries.retain(|entry| {
+            !exclusions
+                .iter()
+                .any(|prefix| prefix.overlaps(&IpPrefix::V6(*entry)))
+        });
 
         incoming_ipv4_entries.sort_unstable();
         incoming_ipv6_entries.sort_unstable();

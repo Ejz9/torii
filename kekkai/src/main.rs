@@ -64,7 +64,7 @@ fn block_ipv4(address: u32) -> bool {
     unsafe { BLOCKLIST_V4.get(address).is_some() }
 }
 fn block_ipv4_prefix(address: u32) -> bool {
-    let key = Key::new(32, address);
+    let key = Key::new(32, address.to_be());
     BLOCKLIST_V4_PREFIX.get(&key).is_some() || MIHARI_V4.get(&key).is_some()
 }
 fn block_ipv6(address: &[u8; 16]) -> bool {

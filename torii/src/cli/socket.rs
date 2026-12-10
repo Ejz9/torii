@@ -110,7 +110,7 @@ pub async fn listener(
                 let exclusions = &state.dynamic_config.load().security.exclusions;
                 let mut blocked = Vec::new();
                 for addr in &bans_args.add {
-                    if exclusions.iter().any(|prefix| prefix.contains(&addr.ip())) {
+                    if exclusions.iter().any(|prefix| prefix.overlaps(addr)) {
                         blocked.push(addr.to_string());
                     }
                 }
@@ -266,11 +266,13 @@ pub enum SocketResponse {
 pub async fn send_socket_message(message: SocketMessage) -> Result<(), Error> {
     let bytes = postcard::to_allocvec(&message)
         .map_err(|e| Error::InvalidCustomSetup(format!("FATAL: Failed to serialize: {e}")))?;
-    let mut stream = UnixStream::connect("/run/torii/torii.sock").await.map_err(|e| {
-        Error::InvalidCustomSetup(format!(
-            "FATAL: Failed to connect to socket is daemon running? {e}"
-        ))
-    })?;
+    let mut stream = UnixStream::connect("/run/torii/torii.sock")
+        .await
+        .map_err(|e| {
+            Error::InvalidCustomSetup(format!(
+                "FATAL: Failed to connect to socket is daemon running? {e}"
+            ))
+        })?;
     stream.write_u32(bytes.len() as u32).await.map_err(|e| {
         Error::InvalidCustomSetup(format!("FATAL: Failed to write bytes length {e}"))
     })?;

@@ -72,11 +72,17 @@ impl Ipv4Prefix {
     pub fn ip(&self) -> std::net::IpAddr {
         std::net::IpAddr::V4(std::net::Ipv4Addr::from(self.addr))
     }
+    pub fn lpm_key(&self) -> aya::maps::lpm_trie::Key<u32> {
+        aya::maps::lpm_trie::Key::new(self.prefix_len, self.addr.to_be())
+    }
 }
 
 impl Ipv6Prefix {
     pub fn ip(&self) -> std::net::IpAddr {
         std::net::IpAddr::V6(std::net::Ipv6Addr::from(self.addr))
+    }
+    pub fn lpm_key(&self) -> aya::maps::lpm_trie::Key<[u8; 16]> {
+        aya::maps::lpm_trie::Key::new(self.prefix_len, self.addr)
     }
 }
 
@@ -99,7 +105,17 @@ impl FromStr for Ipv4Prefix {
             let prefix_len = prefix_len.parse::<u32>()?;
             let addr = addr.parse::<Ipv4Addr>()?;
             if prefix_len > 32 || prefix_len < 8 {
-                return Err(Error::InvalidPrefix(s.to_string()));
+                return Err(Error::InvalidPrefix(format!(
+                    "{s} (IPv4 prefix length must be /8 to /32)"
+                )));
+            }
+            let raw = u32::from(addr);
+            let mask = !0u32 << (32 - prefix_len);
+            if raw & !mask != 0 {
+                return Err(Error::InvalidPrefix(format!(
+                    "{s} (host bits must be zero; did you mean {}/{prefix_len}?)",
+                    Ipv4Addr::from(raw & mask)
+                )));
             }
             return Ok(Self {
                 prefix_len,
@@ -123,7 +139,17 @@ impl FromStr for Ipv6Prefix {
             let prefix_len = prefix_len.parse::<u32>()?;
             let addr = addr.parse::<Ipv6Addr>()?;
             if prefix_len > 128 || prefix_len < 19 {
-                return Err(Error::InvalidPrefix(s.to_string()));
+                return Err(Error::InvalidPrefix(format!(
+                    "{s} (IPv6 prefix length must be /19 to /128)"
+                )));
+            }
+            let raw = u128::from(addr);
+            let mask = !0u128 << (128 - prefix_len);
+            if raw & !mask != 0 {
+                return Err(Error::InvalidPrefix(format!(
+                    "{s} (host bits must be zero; did you mean {}/{prefix_len}?)",
+                    Ipv6Addr::from(raw & mask)
+                )));
             }
             return Ok(Self {
                 prefix_len,
@@ -185,6 +211,9 @@ impl IpPrefix {
             IpPrefix::V6(v6) => v6.ip(),
         }
     }
+    pub fn overlaps(&self, other: &IpPrefix) -> bool {
+        self.contains(&other.ip()) || other.contains(&self.ip())
+    }
 }
 
 impl Display for IpPrefix {
@@ -215,7 +244,7 @@ macro_rules! insert_single {
         if $count >= $limit {
             $dropped += 1;
         } else {
-            let key = aya::maps::lpm_trie::Key::new($item.prefix_len, $item.addr);
+            let key = $item.lpm_key();
             if let Err(e) = $map.insert(&key, 1, 0) {
                 error!("Failed to insert prefix into {}: {e}", $map_name);
             } else {
@@ -228,13 +257,13 @@ macro_rules! insert_single {
 #[macro_export]
 macro_rules! delete_single {
     ($map:expr, $item:expr, $map_name:expr) => {{
-        let key = aya::maps::lpm_trie::Key::new($item.prefix_len, $item.addr);
+        let key = $item.lpm_key();
         let mut deleted = false;
         if let Err(e) = $map.remove(&key) {
-            if let aya::maps::MapError::SyscallError(sys_error) = &e {
-                if sys_error.io_error.raw_os_error() == Some(libc::ENOENT) {
-                    continue;
-                }
+            if let aya::maps::MapError::SyscallError(sys_error) = &e
+                && sys_error.io_error.raw_os_error() == Some(libc::ENOENT)
+            {
+                tracing::debug!("Entry {} not present in {}", $item, $map_name)
             } else {
                 error!(
                     "CRITICAL: Failed to remove IP from {} for abnormal reason: {e}",
