@@ -13,7 +13,11 @@ use rustls::{client::WebPkiServerVerifier, sign::CertifiedKey};
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
-use crate::{acme::dns::verify_certificate_signature, error::Error};
+use crate::{
+    acme::dns::verify_certificate_signature,
+    ebpf::kekkai_manager::{IpPrefix, Ipv4Prefix, Ipv6Prefix},
+    error::Error,
+};
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(deny_unknown_fields)]
@@ -80,6 +84,12 @@ impl ActiveState {
                 ));
             };
             config.security.path_matcher = Some(Arc::new(matcher));
+        }
+        if !config.security.exclusions.contains(&LOCALHOST_V4) {
+            config.security.exclusions.push(LOCALHOST_V4);
+        }
+        if !config.security.exclusions.contains(&LOCALHOST_V6) {
+            config.security.exclusions.push(LOCALHOST_V6);
         }
         let mut individual_certs = HashSet::new();
         let mut wildcard_certs = HashSet::new();
@@ -274,10 +284,15 @@ pub struct SecurityConfig {
     pub forbidden_paths: Vec<String>,
     #[serde(default = "ebpf_strike_threshold")]
     pub ebpf_strike_threshold: u64,
-    #[serde(default = "ebpf_velocity_threshhold")]
-    pub ebpf_velocity_threshhold: u64,
+    #[serde(default = "ebpf_velocity_threshold")]
+    pub ebpf_velocity_threshold: u64,
     #[serde(default = "ebpf_lockout_duration_secs")]
     pub ebpf_lockout_duration_secs: u64,
+    #[serde(
+        default = "default_exclusions",
+        deserialize_with = "deserialize_ip_prefixes"
+    )]
+    pub exclusions: Vec<IpPrefix>,
     #[serde(skip)]
     pub path_matcher: Option<Arc<AhoCorasick>>,
 }
@@ -288,8 +303,9 @@ impl Default for SecurityConfig {
             default_certificate_mode_wildcard: false,
             forbidden_paths: vec![],
             ebpf_strike_threshold: 10,
-            ebpf_velocity_threshhold: 150,
+            ebpf_velocity_threshold: 150,
             ebpf_lockout_duration_secs: 3600,
+            exclusions: vec![],
             path_matcher: None,
         }
     }
@@ -304,11 +320,37 @@ fn forbidden_paths() -> Vec<String> {
 fn ebpf_strike_threshold() -> u64 {
     10
 }
-fn ebpf_velocity_threshhold() -> u64 {
+fn ebpf_velocity_threshold() -> u64 {
     150
 }
 fn ebpf_lockout_duration_secs() -> u64 {
     3600
+}
+
+const LOCALHOST_V4: IpPrefix = IpPrefix::V4(Ipv4Prefix {
+    prefix_len: 32,
+    addr: std::net::Ipv4Addr::LOCALHOST.to_bits(),
+});
+const LOCALHOST_V6: IpPrefix = IpPrefix::V6(Ipv6Prefix {
+    prefix_len: 128,
+    addr: std::net::Ipv6Addr::LOCALHOST.octets(),
+});
+fn default_exclusions() -> Vec<IpPrefix> {
+    vec![LOCALHOST_V4, LOCALHOST_V6]
+}
+
+fn deserialize_ip_prefixes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<IpPrefix>, D::Error> {
+    if deserializer.is_human_readable() {
+        let items = Vec::<String>::deserialize(deserializer)?;
+        items
+            .into_iter()
+            .map(|s| s.parse::<IpPrefix>().map_err(serde::de::Error::custom))
+            .collect()
+    } else {
+        Vec::<IpPrefix>::deserialize(deserializer)
+    }
 }
 
 pub enum DomainTier {
@@ -333,7 +375,7 @@ impl FromStr for DomainTier {
 #[derive(Clone)]
 pub enum SmallPath {
     Static(&'static str),
-    Inline { buf: [u8; 30], len: u8 },
+    Inline { buf: [u8; 62], len: u8 },
     Heap(String),
 }
 
@@ -344,8 +386,8 @@ impl SmallPath {
             return SmallPath::Static("/");
         }
         let bytes = s.as_bytes();
-        if bytes.len() <= 30 {
-            let mut buf = [0u8; 30];
+        if bytes.len() <= 62 {
+            let mut buf = [0u8; 62];
             buf[..bytes.len()].copy_from_slice(bytes);
             SmallPath::Inline {
                 buf,
@@ -388,6 +430,7 @@ mod tests {
             [security]
             default_certificate_mode_wildcard = false
             ebpf_strike_threshold = 10
+            exclusions = ["192.168.0.0/16", "10.0.0.0/8", "::1"]
         "#;
         let res: Result<ToriiConfig, _> = toml::from_str(toml_str);
         assert!(res.is_ok(), "Expected valid TOML to parse successfully");

@@ -1,4 +1,5 @@
-use keidai::{ConnectionEvent, ShinshiName};
+use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
+use keidai::{ConnectionEvent, ShinshiName, create_connection_pools};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,18 +12,14 @@ use crate::error::Error;
 use crate::tunnel::sando::load_or_generate_tunnel_cert;
 use arc_swap::ArcSwap;
 use axum::body::Body;
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::{
-    client::legacy::{Client, connect::HttpConnector},
-    rt::TokioExecutor,
-};
+use hyper_rustls::HttpsConnector;
+use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use jsonwebtoken::DecodingKey;
 use moka::future::Cache;
 use rustls::client::WebPkiServerVerifier;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified};
 use rustls::pki_types::pem::PemObject;
 use rustls::sign::CertifiedKey;
-use rustls::{ClientConfig, RootCertStore, ServerConfig, pki_types};
+use rustls::{RootCertStore, ServerConfig, pki_types};
 use tokio::sync::mpsc;
 use toml::from_str;
 use tracing::info;
@@ -32,7 +29,7 @@ pub struct AppState {
     pub endpoints: Option<Endpoints>,
     pub csrf_cache: Cache<String, String>,
     pub jwks_cache: Cache<String, DecodingKey>,
-    pub limiter_cache: Cache<String, ()>,
+    pub jwks_limiter: DefaultDirectRateLimiter,
     pub dynamic_config: Arc<ArcSwap<ActiveState>>,
     pub connection_pool: Client<HttpsConnector<HttpConnector>, Body>,
     pub insecure_connection_pool: Client<HttpsConnector<HttpConnector>, Body>,
@@ -53,13 +50,15 @@ const DEFAULT_CONFIG_STRING: &str = r#"
 # Determines if the proxy opts for wildcard certificates or individual certificates
 default_certificate_mode_wildcard = false
 # Paths an IP will be blocked for accessing
-forbidden_paths: ["../", "%2e%2e", "/.env", "/cgi-bin/", "${"]
+forbidden_paths = ["../", "%2e%2e", "/.env", "${"]
 # The number of malicious requests before the kernel drops the IP at the NIC
 ebpf_strike_threshold = 10
 # The number of request allowed in one second before striking an IP
-ebpf_velocity_threshhold = 150
+ebpf_velocity_threshold = 150
 # How long (in seconds) the offending IP remains locked out
 ebpf_lockout_duration_secs = 300
+# IPs that cannot be added to the eBPF maps
+exclusions = ["192.168.0.0/16", "10.0.0.0/8"]
 
 [routes]
 # Routes are defined by their subdomain and path
@@ -105,10 +104,9 @@ impl AppState {
             .time_to_live(Duration::from_secs(300))
             .build();
         let jwks_cache: Cache<String, DecodingKey> = Cache::new(20);
-        let limiter_cache: Cache<String, ()> = Cache::builder()
-            .max_capacity(10)
-            .time_to_live(Duration::from_secs(15))
-            .build();
+        let jwks_limiter = RateLimiter::direct(
+            Quota::with_period(Duration::from_secs(15)).expect("15s cannot be zero"),
+        );
         let configuration_file = read_to_string(config_path).await?;
         let configuration_parsed = from_str(&configuration_file)?;
         let mut cert_store = RootCertStore::empty();
@@ -155,39 +153,13 @@ impl AppState {
         let certificates = Arc::new(ArcSwap::from_pointee(certs));
         let sidecars = Arc::new(ArcSwap::from_pointee(HashMap::new()));
         let (tunnel_config, tunnel_fingerprint) = load_or_generate_tunnel_cert(&config.sando_path)?;
-        let mut http = HttpConnector::new();
-        http.set_nodelay(true);
-        http.set_keepalive(Some(Duration::from_secs(60)));
-        let connector = HttpsConnectorBuilder::new()
-            .with_native_roots()
-            .expect("valid native roots")
-            .https_or_http()
-            .enable_http1()
-            .wrap_connector(http.clone());
-        let tls_no_verify = NoCertificateVerification {};
-        let insecure_tls_config = ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(tls_no_verify))
-            .with_no_client_auth();
-        let insecure_connector = HttpsConnectorBuilder::new()
-            .with_tls_config(insecure_tls_config)
-            .https_or_http()
-            .enable_http1()
-            .wrap_connector(http);
-        let connection_pool = Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(std::time::Duration::from_secs(60))
-            .pool_max_idle_per_host(usize::MAX)
-            .build(connector);
-        let insecure_connection_pool = Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(std::time::Duration::from_secs(60))
-            .pool_max_idle_per_host(usize::MAX)
-            .build(insecure_connector);
+        let (connection_pool, insecure_connection_pool) = create_connection_pools(None)?;
         Ok(Self {
             config,
             endpoints,
             csrf_cache,
             jwks_cache,
-            limiter_cache,
+            jwks_limiter,
             dynamic_config,
             connection_pool,
             insecure_connection_pool,
@@ -200,42 +172,5 @@ impl AppState {
             config_reload_tx,
             root_keypair,
         })
-    }
-}
-
-#[derive(Debug)]
-pub struct NoCertificateVerification {}
-
-impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
-    fn verify_server_cert(
-        &self,
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &[rustls::pki_types::CertificateDer<'_>],
-        _: &rustls::pki_types::ServerName<'_>,
-        _: &[u8],
-        _: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        _: &[u8],
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-    fn verify_tls13_signature(
-        &self,
-        _: &[u8],
-        _: &rustls::pki_types::CertificateDer<'_>,
-        _: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::aws_lc_rs::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
     }
 }

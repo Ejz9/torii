@@ -145,7 +145,6 @@ pub async fn enforce_auth(
             inject_headers(req.headers_mut(), &mut authorizer)?;
         }
     }
-    // CHECK FOR TORII SESSION COOKIE
     return Ok(next.run(req).await.into_response());
 }
 

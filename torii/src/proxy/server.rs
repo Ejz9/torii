@@ -4,10 +4,6 @@ use http_body_util::BodyExt;
 use hyper::StatusCode;
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use keidai::{ConnectionEvent, ShinshiName};
-use rustls::{
-    server::{ClientHello, ResolvesServerCert},
-    sign::CertifiedKey,
-};
 use std::{collections::HashMap, net::IpAddr, sync::Arc, time::Duration};
 use tokio::{io::AsyncWriteExt, net::TcpListener};
 use tokio_rustls::TlsAcceptor;
@@ -16,37 +12,6 @@ use tower::Service;
 use tracing::{debug, error};
 
 use crate::{cli::config::ActiveState, proxy::sni::extract_sni};
-
-#[derive(Debug)]
-pub struct CertificateResolver {
-    certificates: Arc<ArcSwap<HashMap<String, Arc<CertifiedKey>>>>,
-}
-
-impl CertificateResolver {
-    pub fn new(certificates: Arc<ArcSwap<HashMap<String, Arc<CertifiedKey>>>>) -> Self {
-        Self { certificates }
-    }
-}
-
-impl ResolvesServerCert for CertificateResolver {
-    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let domain = client_hello.server_name()?;
-        let certificates = self.certificates.load();
-        if let Some(cert) = certificates.get(domain) {
-            return Some(cert.clone());
-        }
-        if let Some((_, root)) = domain.split_once('.') {
-            for (key, cert) in certificates.iter() {
-                if let Some(suffix) = key.strip_prefix("*.") {
-                    if suffix == root {
-                        return Some(cert.clone());
-                    }
-                }
-            }
-        }
-        None
-    }
-}
 
 // TCP HTTP connection server based on RFC 9112 and RFC 9113
 pub async fn serve(
@@ -89,11 +54,30 @@ pub async fn serve(
         let config = Arc::clone(&dynamic_config);
         let tunnels = Arc::clone(&sidecars);
 
+        let active = config.load();
+
         tokio::spawn(async move {
-            let mut peek_buf = [0u8; 4096];
-            let ch_bytes =
-                match tokio::time::timeout(Duration::from_secs(5), tcp_stream.peek(&mut peek_buf))
-                    .await
+            if !active.sidecar_routes.is_empty() {
+                let mut peek_buf = [0u8; 4096];
+                let ch_bytes = match tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        let n = tcp_stream.peek(&mut peek_buf).await?;
+                        if n == 0 || n >= peek_buf.len() {
+                            return Ok::<usize, std::io::Error>(n);
+                        }
+                        if n >= 5 && peek_buf[0] == 0x16 {
+                            let record_len =
+                                5 + u16::from_be_bytes([peek_buf[3], peek_buf[4]]) as usize;
+                            if n >= record_len.min(peek_buf.len()) {
+                                return Ok(n);
+                            }
+                        } else if n >= 5 {
+                            return Ok(n);
+                        }
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
                 {
                     Ok(Ok(ch_bytes)) => ch_bytes,
                     _ => {
@@ -108,58 +92,60 @@ pub async fn serve(
                         return;
                     }
                 };
-            if let Some(domain) = extract_sni(&peek_buf[..ch_bytes]) {
-                let active = config.load();
-                if let Some(sidecar_id) = active.sidecar_routes.get(domain) {
-                    drop(permit);
-                    let sidecar_conn = tunnels.load().get(sidecar_id).cloned();
-                    if let Some(conn) = sidecar_conn {
-                        let Ok(Ok((mut quic_send, mut quic_recv))) =
-                            tokio::time::timeout(Duration::from_secs(3), conn.open_bi()).await
-                        else {
+                if let Some(domain) = extract_sni(&peek_buf[..ch_bytes]) {
+                    let active = config.load();
+                    if let Some(sidecar_id) = active.sidecar_routes.get(domain) {
+                        drop(permit);
+                        let sidecar_conn = tunnels.load().get(sidecar_id).cloned();
+                        if let Some(conn) = sidecar_conn {
+                            let Ok(Ok((mut quic_send, mut quic_recv))) =
+                                tokio::time::timeout(Duration::from_secs(3), conn.open_bi()).await
+                            else {
+                                let _ = tx.try_send(ConnectionEvent::new(
+                                    0,
+                                    502,
+                                    "",
+                                    remote_addr.ip(),
+                                    "QUIC",
+                                ));
+                                return;
+                            };
+                            let ip_bytes = match remote_addr.ip() {
+                                IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
+                                IpAddr::V6(v6) => v6.octets(),
+                            };
+                            if quic_send.write_all(&ip_bytes).await.is_err()
+                                || quic_send.write_u16(remote_addr.port()).await.is_err()
+                            {
+                                let _ = tx.try_send(ConnectionEvent::new(
+                                    0,
+                                    502,
+                                    "",
+                                    remote_addr.ip(),
+                                    "QUIC",
+                                ));
+                            }
+                            let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
+                            let _ = tokio::join!(
+                                tokio::io::copy(&mut tcp_read, &mut quic_send),
+                                tokio::io::copy(&mut quic_recv, &mut tcp_write)
+                            );
+                            return;
+                        } else {
+                            debug!("Sidecar '{sidecar_id}' for '{domain}' is offline");
                             let _ = tx.try_send(ConnectionEvent::new(
-                                0,
-                                502,
+                                5000,
+                                503,
                                 "",
                                 remote_addr.ip(),
-                                "QUIC",
+                                "TCP",
                             ));
                             return;
-                        };
-                        let ip_bytes = match remote_addr.ip() {
-                            IpAddr::V4(v4) => v4.to_ipv6_mapped().octets(),
-                            IpAddr::V6(v6) => v6.octets(),
-                        };
-                        if quic_send.write_all(&ip_bytes).await.is_err()
-                            || quic_send.write_u16(remote_addr.port()).await.is_err()
-                        {
-                            let _ = tx.try_send(ConnectionEvent::new(
-                                0,
-                                502,
-                                "",
-                                remote_addr.ip(),
-                                "QUIC",
-                            ));
                         }
-                        let (mut tcp_read, mut tcp_write) = tcp_stream.into_split();
-                        let _ = tokio::join!(
-                            tokio::io::copy(&mut tcp_read, &mut quic_send),
-                            tokio::io::copy(&mut quic_recv, &mut tcp_write)
-                        );
-                        return;
-                    } else {
-                        debug!("Sidecar '{sidecar_id}' for '{domain}' is offline");
-                        let _ = tx.try_send(ConnectionEvent::new(
-                            5000,
-                            503,
-                            "",
-                            remote_addr.ip(),
-                            "TCP",
-                        ));
-                        return;
                     }
                 }
             }
+
             let stream =
                 match tokio::time::timeout(Duration::from_secs(5), tls_acceptor.accept(tcp_stream))
                     .await

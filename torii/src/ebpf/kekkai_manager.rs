@@ -30,6 +30,7 @@ use crate::{
 #[derive(
     Copy,
     Clone,
+    Debug,
     Eq,
     PartialEq,
     IntoBytes,
@@ -50,6 +51,7 @@ pub struct Ipv4Prefix {
 #[derive(
     Copy,
     Clone,
+    Debug,
     Eq,
     PartialEq,
     IntoBytes,
@@ -64,6 +66,24 @@ pub struct Ipv4Prefix {
 pub struct Ipv6Prefix {
     pub prefix_len: u32,
     pub addr: [u8; 16],
+}
+
+impl Ipv4Prefix {
+    pub fn ip(&self) -> std::net::IpAddr {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::from(self.addr))
+    }
+    pub fn lpm_key(&self) -> aya::maps::lpm_trie::Key<u32> {
+        aya::maps::lpm_trie::Key::new(self.prefix_len, self.addr.to_be())
+    }
+}
+
+impl Ipv6Prefix {
+    pub fn ip(&self) -> std::net::IpAddr {
+        std::net::IpAddr::V6(std::net::Ipv6Addr::from(self.addr))
+    }
+    pub fn lpm_key(&self) -> aya::maps::lpm_trie::Key<[u8; 16]> {
+        aya::maps::lpm_trie::Key::new(self.prefix_len, self.addr)
+    }
 }
 
 impl Display for Ipv4Prefix {
@@ -85,7 +105,17 @@ impl FromStr for Ipv4Prefix {
             let prefix_len = prefix_len.parse::<u32>()?;
             let addr = addr.parse::<Ipv4Addr>()?;
             if prefix_len > 32 || prefix_len < 8 {
-                return Err(Error::InvalidPrefix(s.to_string()));
+                return Err(Error::InvalidPrefix(format!(
+                    "{s} (IPv4 prefix length must be /8 to /32)"
+                )));
+            }
+            let raw = u32::from(addr);
+            let mask = !0u32 << (32 - prefix_len);
+            if raw & !mask != 0 {
+                return Err(Error::InvalidPrefix(format!(
+                    "{s} (host bits must be zero; did you mean {}/{prefix_len}?)",
+                    Ipv4Addr::from(raw & mask)
+                )));
             }
             return Ok(Self {
                 prefix_len,
@@ -109,7 +139,17 @@ impl FromStr for Ipv6Prefix {
             let prefix_len = prefix_len.parse::<u32>()?;
             let addr = addr.parse::<Ipv6Addr>()?;
             if prefix_len > 128 || prefix_len < 19 {
-                return Err(Error::InvalidPrefix(s.to_string()));
+                return Err(Error::InvalidPrefix(format!(
+                    "{s} (IPv6 prefix length must be /19 to /128)"
+                )));
+            }
+            let raw = u128::from(addr);
+            let mask = !0u128 << (128 - prefix_len);
+            if raw & !mask != 0 {
+                return Err(Error::InvalidPrefix(format!(
+                    "{s} (host bits must be zero; did you mean {}/{prefix_len}?)",
+                    Ipv6Addr::from(raw & mask)
+                )));
             }
             return Ok(Self {
                 prefix_len,
@@ -126,13 +166,54 @@ impl FromStr for Ipv6Prefix {
     }
 }
 
+// SAFETY: Both structs have `#[repr(C)]` and zerocopy traits. Invalid ordering, patterns, or padding do not occur.
 unsafe impl aya::Pod for Ipv4Prefix {}
 unsafe impl aya::Pod for Ipv6Prefix {}
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub enum IpPrefix {
     V4(Ipv4Prefix),
     V6(Ipv6Prefix),
+}
+
+impl IpPrefix {
+    pub fn contains(&self, ip: &std::net::IpAddr) -> bool {
+        match (self, ip) {
+            (IpPrefix::V4(prefix), std::net::IpAddr::V4(ipv4)) => {
+                let mask = if prefix.prefix_len == 0 {
+                    0
+                } else {
+                    !0u32 << (32 - prefix.prefix_len)
+                };
+                (u32::from(*ipv4) & mask) == (prefix.addr & mask)
+            }
+            (IpPrefix::V6(prefix), std::net::IpAddr::V6(ipv6)) => {
+                let ip_octets = ipv6.octets();
+                let full_bytes = (prefix.prefix_len / 8) as usize;
+                let remainder_bits = prefix.prefix_len % 8;
+                if ip_octets[..full_bytes] != prefix.addr[..full_bytes] {
+                    return false;
+                }
+                if remainder_bits > 0 {
+                    let mask = !0u8 << (8 - remainder_bits);
+                    if (ip_octets[full_bytes] & mask) != (prefix.addr[full_bytes] & mask) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    pub fn ip(&self) -> std::net::IpAddr {
+        match self {
+            IpPrefix::V4(v4) => v4.ip(),
+            IpPrefix::V6(v6) => v6.ip(),
+        }
+    }
+    pub fn overlaps(&self, other: &IpPrefix) -> bool {
+        self.contains(&other.ip()) || other.contains(&self.ip())
+    }
 }
 
 impl Display for IpPrefix {
@@ -163,7 +244,7 @@ macro_rules! insert_single {
         if $count >= $limit {
             $dropped += 1;
         } else {
-            let key = aya::maps::lpm_trie::Key::new($item.prefix_len, $item.addr);
+            let key = $item.lpm_key();
             if let Err(e) = $map.insert(&key, 1, 0) {
                 error!("Failed to insert prefix into {}: {e}", $map_name);
             } else {
@@ -176,13 +257,13 @@ macro_rules! insert_single {
 #[macro_export]
 macro_rules! delete_single {
     ($map:expr, $item:expr, $map_name:expr) => {{
-        let key = aya::maps::lpm_trie::Key::new($item.prefix_len, $item.addr);
+        let key = $item.lpm_key();
         let mut deleted = false;
         if let Err(e) = $map.remove(&key) {
-            if let aya::maps::MapError::SyscallError(sys_error) = &e {
-                if sys_error.io_error.raw_os_error() == Some(libc::ENOENT) {
-                    continue;
-                }
+            if let aya::maps::MapError::SyscallError(sys_error) = &e
+                && sys_error.io_error.raw_os_error() == Some(libc::ENOENT)
+            {
+                tracing::debug!("Entry {} not present in {}", $item, $map_name)
             } else {
                 error!(
                     "CRITICAL: Failed to remove IP from {} for abnormal reason: {e}",
@@ -325,6 +406,8 @@ pub fn save_sets_to_disk<T: IntoBytes + Immutable, P: AsRef<Path>>(
 
 pub fn load_sets_from_disk<P: AsRef<Path>>(path: P) -> Result<Mmap, Error> {
     let file = File::open(path)?;
+    // SAFETY: The target file resides by default in /var/lib/torii/ inside Torii's private dynamic data directory and is written atomically via temporary files before renaming.
+    // No concurrent processes modify or truncate this file while mapped.
     Ok(unsafe { Mmap::map(&file)? })
 }
 
@@ -425,6 +508,7 @@ pub async fn run(
         (&state.config.mihari_provider, mihari_notify)
     {
         child_workers.spawn(mihari::run(
+            Arc::clone(&state.dynamic_config),
             mihari_provider.clone(),
             state.config.mihari_interval,
             state.config.kekkai_path.clone(),
@@ -456,6 +540,8 @@ async fn init_ebpf(iface: &str) -> anyhow::Result<aya::Ebpf> {
         rlim_cur: libc::RLIM_INFINITY,
         rlim_max: libc::RLIM_INFINITY,
     };
+    // SAFETY: `rlim` is a valid struct on the stack with RLIM_INFINITY values.
+    // `setrlimit` is a standard POSIX syscall to allow eBPF map memory allocation.
     let ret = unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &rlim) };
     if ret != 0 {
         debug!("remove limit on locked memory failed, ret is: {ret}");
@@ -495,8 +581,14 @@ async fn init_ebpf(iface: &str) -> anyhow::Result<aya::Ebpf> {
         .context("FATAL: Failed to find named program inside the compiled eBPF ELF file")?
         .try_into()?;
     program.load()?;
-    program.attach(iface, XdpMode::Driver)
-        .context("failed to attach the XDP program with default mode - try changing XdpMode::default() to XdpMode::Skb")?;
+    if let Err(e) = program.attach(iface, XdpMode::Driver) {
+        warn!(
+            "Native XDP driver mode not supported on {iface}: {e}. Falling back to generic SKB mode..."
+        );
+        program
+            .attach(iface, XdpMode::Skb)
+            .context("Failed to attach XDP in SKB mode")?;
+    }
 
     log::info!("Kekkai eBPF successfully attached to {}", iface);
     Ok(ebpf)

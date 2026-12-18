@@ -15,10 +15,11 @@ use tracing::{error, info};
 
 use crate::{
     cli::{
-        cli::{BansArgs, IpFilter, TunnelArgs},
+        cli::{BanSource, BansArgs, IpFilter, TunnelArgs},
         config::{ActiveState, ToriiConfig},
     },
     ebpf::{
+        hashira::EbpfEntry,
         kekkai_manager::IpPrefix,
         ofuda::{OfudaEntry, get_ofuda_list},
     },
@@ -37,11 +38,12 @@ pub async fn listener(
         )>,
     >,
     ofuda_tx: tokio::sync::mpsc::Sender<OfudaEntry>,
+    hashira_tx: tokio::sync::mpsc::Sender<EbpfEntry>,
     mihari_notify: Option<Arc<tokio::sync::Notify>>,
     cancel_token: CancellationToken,
 ) -> anyhow::Result<()> {
-    std::fs::remove_file("/tmp/torii.sock").ok();
-    let Ok(listener) = UnixListener::bind("/tmp/torii.sock") else {
+    std::fs::remove_file("/run/torii/torii.sock").ok();
+    let Ok(listener) = UnixListener::bind("/run/torii/torii.sock") else {
         error!("FATAL: Failed to create config socket, does it already exist?");
         std::process::exit(1)
     };
@@ -105,6 +107,35 @@ pub async fn listener(
                 }
             }
             SocketMessage::UpdateBans(bans_args) => {
+                let exclusions = &state.dynamic_config.load().security.exclusions;
+                let mut blocked = Vec::new();
+                for addr in &bans_args.add {
+                    if exclusions.iter().any(|prefix| prefix.overlaps(addr)) {
+                        blocked.push(addr.to_string());
+                    }
+                }
+                if !blocked.is_empty() {
+                    send_message(
+                        &mut stream,
+                        SocketResponse::FatalError(format!(
+                            "Cannot ban excluded address(es): {}",
+                            blocked.join(", ")
+                        )),
+                    )
+                    .await;
+                    continue;
+                }
+                for addr in &bans_args.remove {
+                    match addr {
+                        IpPrefix::V4(v4) if v4.prefix_len == 32 => {
+                            let _ = hashira_tx.try_send(EbpfEntry::DeleteIpv4(v4.addr));
+                        }
+                        IpPrefix::V6(v6) if v6.prefix_len == 128 => {
+                            let _ = hashira_tx.try_send(EbpfEntry::DeleteIpv6Addr(v6.addr));
+                        }
+                        _ => {}
+                    }
+                }
                 let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), Vec<String>>>();
                 let entry: OfudaEntry = (bans_args, tx).into();
                 if let Err(e) = ofuda_tx.send(entry).await {
@@ -126,13 +157,42 @@ pub async fn listener(
                     }
                 }
             }
-            SocketMessage::ListBans(filter) => {
-                match get_ofuda_list(&filter, &state.config.kekkai_path).await {
-                    Ok(bans) => send_message(&mut stream, SocketResponse::ListBans(bans)).await,
-                    Err(e) => {
-                        send_message(&mut stream, SocketResponse::FatalError(e.to_string())).await
+            SocketMessage::ListBans { filter, source } => {
+                let mut errors = Vec::new();
+                let manual = if source != BanSource::Dynamic {
+                    match get_ofuda_list(&filter, &state.config.kekkai_path).await {
+                        Ok(bans) => Some(bans),
+                        Err(e) => {
+                            errors.push(format!("Failed to retrieve manual bans: {e}"));
+                            None
+                        }
                     }
+                } else {
+                    None
+                };
+                let dynamic = if source != BanSource::Manual {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    if let Err(e) = hashira_tx.send(EbpfEntry::GetBans(filter, tx)).await {
+                        errors.push(format!("Failed to query Hashira worker: {e}"));
+                        None
+                    } else {
+                        match rx.await {
+                            Ok(bans) => Some(bans),
+                            Err(e) => {
+                                errors
+                                    .push(format!("Hashira worker dropped response channel: {e}"));
+                                None
+                            }
+                        }
+                    }
+                } else {
+                    None
+                };
+                if !errors.is_empty() {
+                    send_message(&mut stream, SocketResponse::FatalError(errors.join("; "))).await;
+                    continue;
                 }
+                send_message(&mut stream, SocketResponse::ListBans { manual, dynamic }).await;
             }
             SocketMessage::ReloadMihari => {
                 if let Some(mihari_notify) = &mihari_notify {
@@ -186,7 +246,7 @@ pub async fn listener(
 pub enum SocketMessage {
     ReloadConfig(ToriiConfig),
     UpdateBans(BansArgs),
-    ListBans(IpFilter),
+    ListBans { filter: IpFilter, source: BanSource },
     ReloadMihari,
     TunnelInit(TunnelArgs),
 }
@@ -196,18 +256,23 @@ pub enum SocketResponse {
     Success,
     PartialSuccess(Vec<String>),
     FatalError(String),
-    ListBans(Vec<IpPrefix>),
+    ListBans {
+        manual: Option<Vec<IpPrefix>>,
+        dynamic: Option<Vec<IpPrefix>>,
+    },
     TunnelCommand(String),
 }
 
 pub async fn send_socket_message(message: SocketMessage) -> Result<(), Error> {
     let bytes = postcard::to_allocvec(&message)
         .map_err(|e| Error::InvalidCustomSetup(format!("FATAL: Failed to serialize: {e}")))?;
-    let mut stream = UnixStream::connect("/tmp/torii.sock").await.map_err(|e| {
-        Error::InvalidCustomSetup(format!(
-            "FATAL: Failed to connect to socket is daemon running? {e}"
-        ))
-    })?;
+    let mut stream = UnixStream::connect("/run/torii/torii.sock")
+        .await
+        .map_err(|e| {
+            Error::InvalidCustomSetup(format!(
+                "FATAL: Failed to connect to socket is daemon running? {e}"
+            ))
+        })?;
     stream.write_u32(bytes.len() as u32).await.map_err(|e| {
         Error::InvalidCustomSetup(format!("FATAL: Failed to write bytes length {e}"))
     })?;
@@ -241,13 +306,25 @@ pub async fn send_socket_message(message: SocketMessage) -> Result<(), Error> {
             "Partial success: The following issues occurred:\n - {}",
             errors.join("\n - ")
         ))),
-        SocketResponse::ListBans(bans) => {
-            if bans.is_empty() {
-                println!("There are no active bans");
-            } else {
-                println!("Active Bans:");
-                for ban in &bans {
-                    println!("- {ban}");
+        SocketResponse::ListBans { manual, dynamic } => {
+            if let Some(manual) = manual {
+                if manual.is_empty() {
+                    println!("There are no active manual bans.");
+                } else {
+                    println!("Manual Bans (Ofuda):");
+                    for ban in &manual {
+                        println!("- {ban}");
+                    }
+                }
+            }
+            if let Some(dynamic) = dynamic {
+                if dynamic.is_empty() {
+                    println!("There are no active dynamic bans.");
+                } else {
+                    println!("Dynamic Bans (Hashira):");
+                    for ban in &dynamic {
+                        println!("- {ban}");
+                    }
                 }
             }
             Ok(())

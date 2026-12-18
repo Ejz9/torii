@@ -1,0 +1,5 @@
+name = "torii"
+compatibility_date = "2026-12-16"
+
+[assets]
+directory = "./docs/book"

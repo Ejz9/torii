@@ -1,0 +1,24 @@
+[book]
+authors = ["Edward Zurakowski"]
+language = "en"
+src = "src"
+title = "Torii Gateway Documentation"
+description = "High-performance, zero trust reverse proxy and E2EE QUIC gateway documentation."
+
+[output.html]
+git-repository-url = "https://github.com/Ejz9/torii"
+edit-url-template = "https://github.com/Ejz9/torii/edit/main/docs/{path}"
+default-theme = "light"
+preferred-dark-theme = "ayu"
+#mathjax-support = true
+
+[output.html.search]
+enable = true
+limit-results = 30
+teaser-word-count = 30
+use-boolean-and = true
+boost-title = 2
+boost-hierarchy = 1
+boost-paragraph = 1
+expand = true
+heading-split-level = 3

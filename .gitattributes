@@ -1,0 +1,10 @@
+# Keep Linguist and language statistics focused on Rust source code.
+docs/** linguist-documentation
+install/** linguist-vendored
+.github/** linguist-vendored
+*.sh linguist-vendored
+*.cfg linguist-documentation
+*.conf linguist-documentation
+*.service linguist-vendored
+LICENSE linguist-documentation
+wrangler.toml linguist-vendored

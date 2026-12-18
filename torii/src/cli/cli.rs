@@ -5,7 +5,12 @@ use crate::ebpf::kekkai_manager::IpPrefix;
 #[derive(clap::Parser)]
 #[clap(author, version, about, long_about = None)]
 pub struct Cli {
-    #[arg(short = 'c', long = "config", default_value = "/etc/torii/config.toml")]
+    #[arg(
+        short = 'c',
+        long = "config",
+        global = true,
+        default_value = "/etc/torii/config.toml"
+    )]
     pub config: String,
 
     #[command(subcommand)]
@@ -30,6 +35,8 @@ pub struct BansArgs {
     pub remove: Vec<IpPrefix>,
     #[arg(short = 'l', long = "list", default_missing_value = "both")]
     pub list: Option<IpFilter>,
+    #[arg(short = 's', long = "source", default_value = "both")]
+    pub source: BanSource,
 }
 
 #[derive(clap::ValueEnum, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -38,6 +45,14 @@ pub enum IpFilter {
     V4,
     V6,
     Both,
+}
+
+#[derive(clap::ValueEnum, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum BanSource {
+    Both,
+    Manual,
+    Dynamic,
 }
 
 #[derive(clap::Args, Clone, serde::Serialize, serde::Deserialize)]

@@ -17,13 +17,17 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
-use crate::cli::config::ActiveState;
+use crate::{
+    cli::{cli::IpFilter, config::ActiveState},
+    ebpf::kekkai_manager::{IpPrefix, Ipv4Prefix, Ipv6Prefix},
+};
 
 pub enum EbpfEntry {
     InsertIpv4(u32),
     DeleteIpv4(u32),
     InsertIpv6Addr([u8; 16]),
     DeleteIpv6Addr([u8; 16]),
+    GetBans(IpFilter, tokio::sync::oneshot::Sender<Vec<IpPrefix>>),
 }
 
 pub async fn run(
@@ -68,6 +72,26 @@ pub async fn run(
                         if let Err(e) = blocklist_v6.remove(&addr) {
                             error!("Failed to remove IPv6 address from BLOCKLIST_V6: {e}")
                         }
+                    }
+                    EbpfEntry::GetBans(filter, reply) => {
+                        let mut bans = Vec::new();
+                        if filter != IpFilter::V6 {
+                            bans.extend(blocklist_v4.keys().flatten().map(|addr| {
+                                IpPrefix::V4(Ipv4Prefix {
+                                    prefix_len: 32,
+                                    addr,
+                                })
+                            }));
+                        }
+                        if filter != IpFilter::V4 {
+                            bans.extend(blocklist_v6.keys().flatten().map(|addr| {
+                                IpPrefix::V6(Ipv6Prefix {
+                                    prefix_len: 128,
+                                    addr,
+                                })
+                            }));
+                        }
+                        let _ = reply.send(bans);
                     }
                 }
             }
@@ -199,8 +223,15 @@ impl PolicyEngine {
         let mut strikes: u32 = 0;
 
         let request_count = self.velocity_tracker.get_with(event.ip_addr(), || 0) + 1;
+        if security_config
+            .exclusions
+            .iter()
+            .any(|prefix| prefix.contains(&event.ip_addr()))
+        {
+            return;
+        }
         self.velocity_tracker.insert(event.ip_addr(), request_count);
-        if request_count > security_config.ebpf_velocity_threshhold as u32 {
+        if request_count > security_config.ebpf_velocity_threshold as u32 {
             strikes += security_config.ebpf_strike_threshold as u32;
         }
 

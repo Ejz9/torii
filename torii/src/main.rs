@@ -14,6 +14,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use anyhow::Context;
 use axum::routing::any;
 use clap::Parser;
+use keidai::CertificateResolver;
 use keidai::ConnectionEvent;
 use quinn::crypto::rustls::QuicServerConfig;
 use rustls::ServerConfig;
@@ -48,8 +49,7 @@ use crate::ebpf::ofuda::OfudaEntry;
 use crate::env::Config;
 use crate::proxy::middleware::temizuya;
 use crate::proxy::router::handle_any;
-use crate::proxy::server::serve_h3;
-use crate::proxy::server::{CertificateResolver, serve};
+use crate::proxy::server::{serve, serve_h3};
 use crate::state::AppState;
 use crate::tunnel::sando;
 use crate::{auth::oidc::auth_redirect, proxy::middleware::enforce_auth};
@@ -138,6 +138,7 @@ async fn main() -> anyhow::Result<()> {
                 config_reload_tx,
                 acme_tx,
                 ofuda_tx,
+                hashira_tx.clone(),
                 mihari_notify.clone(),
                 worker_token.clone(),
             ));
@@ -159,19 +160,17 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             worker_set.spawn(sando::listener(network_token.clone(), state.clone()));
-            if let Some(endpoints) = &state.endpoints {
-                fetch_jwks(&endpoints, &state.jwks_cache).await?;
-            }
             let private_routes = Router::new()
                 .route("/", any(handle_any))
                 .route("/{*path}", any(handle_any))
                 .route_layer(middleware::from_fn_with_state(state.clone(), enforce_auth));
             let mut app = Router::new().merge(private_routes);
-            if state.config.oidc_provider.is_some() {
+            if let Some(endpoints) = &state.endpoints {
+                fetch_jwks(endpoints, &state.jwks_cache).await?;
                 let auth_routes = Router::new()
                     .route("/auth/login", any(auth_redirect))
                     .route("/auth/callback", any(auth_callback));
-                app = app.merge(auth_routes)
+                app = app.merge(auth_routes);
             };
             let app = app
                 .layer(middleware::from_fn_with_state(state.clone(), temizuya))
@@ -212,14 +211,22 @@ async fn main() -> anyhow::Result<()> {
                 socket.set_reuseaddr(true)?;
                 socket.set_reuseport(true)?;
                 let timeout_secs: libc::c_int = 5;
-                unsafe {
+                // SAFETY: `socket.as_raw_fd()` returns a valid open file descriptor managed by Tokio.
+                // `timeout_secs` is a valid, properly aligned integer on the local stack whose lifetime outlasts this synchronous syscall
+                let ret = unsafe {
                     libc::setsockopt(
                         socket.as_raw_fd(),
                         libc::IPPROTO_TCP,
                         libc::TCP_DEFER_ACCEPT,
                         &timeout_secs as *const _ as *const libc::c_void,
                         std::mem::size_of_val(&timeout_secs) as libc::socklen_t,
-                    );
+                    )
+                };
+                if ret != 0 {
+                    warn!(
+                        "Failed to set TCP_DEFER_ACCEPT on listener socket: {}",
+                        std::io::Error::last_os_error()
+                    )
                 }
                 socket.bind(socket_addr)?;
                 let listener = socket.listen(10240)?;
@@ -289,9 +296,12 @@ async fn main() -> anyhow::Result<()> {
         }
         Commands::Bans(bans_args) => {
             if let Some(filter) = bans_args.list {
-                send_socket_message(SocketMessage::ListBans(filter))
-                    .await
-                    .context("FATAL: Daemon failed to retrieve ban list")?;
+                send_socket_message(SocketMessage::ListBans {
+                    filter,
+                    source: bans_args.source,
+                })
+                .await
+                .context("FATAL: Daemon failed to retrieve ban list")?;
             } else {
                 send_socket_message(SocketMessage::UpdateBans(bans_args))
                     .await
