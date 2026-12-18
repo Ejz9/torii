@@ -28,7 +28,7 @@
   - [Reverse Tunnel Matrix](benchmarks/tunnel_matrix.md)
   - [SYN Flood Attack Resilience](benchmarks/attack_resilience.md)
 
-- [FAQ](README.md)
+- [FAQ](faq.md)
   - [Contributing](contributing.md)
   - [Naming](naming.md)
   - [Shinto Shrine History](shrine_history.md)
