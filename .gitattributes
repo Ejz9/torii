@@ -7,3 +7,4 @@ install/** linguist-vendored
 *.conf linguist-documentation
 *.service linguist-vendored
 LICENSE linguist-documentation
+wrangler.toml linguist-vendored
