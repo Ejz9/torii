@@ -1,0 +1,42 @@
+[Unit]
+Description=Torii Identity-Aware eBPF Gateway
+Documentation=https://torii.ztree.dev
+After=network.target network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=torii
+Group=torii
+EnvironmentFile=-/etc/torii/.env
+
+ConfigurationDirectory=torii
+ConfigurationDirectoryMode=0750
+StateDirectory=torii
+StateDirectoryMode=0700
+RuntimeDirectory=torii
+RuntimeDirectoryMode=0750
+
+ExecStart=/usr/local/bin/torii start -c /etc/torii/config.toml
+ExecReload=/usr/local/bin/torii reload
+Restart=always
+RestartSec=3s
+
+# Minimum Linux kernel capabilities for eBPF and port 443
+AmbientCapabilities=CAP_NET_ADMIN CAP_BPF CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_BPF CAP_NET_BIND_SERVICE
+
+# Increase memory limits for eBPF
+LimitMEMLOCK=infinity
+LimitNOFILE=1048576
+
+# Hardening & Isolation
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=full
+ProtectControlGroups=true
+PrivateTmp=true
+RestrictSUIDSGID=true
+
+[Install]
+WantedBy=multi-user.target
