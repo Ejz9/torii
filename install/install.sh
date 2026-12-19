@@ -72,6 +72,7 @@ install_binary() {
         arch="$(uname -m)"
         local url="https://github.com/${REPO}/releases/latest/download/${bin}-linux-${arch}"
         echo "==> Downloading ${bin} for (${arch}) from GitHub Releases..."
+        tmp="$(mktemp "/usr/local/bin/.${bin}.XXXXXX")"
         if ! curl -fsSL "$url" -o "$tmp"; then
             rm -f "$tmp"
             exit 1
