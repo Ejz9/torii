@@ -68,12 +68,16 @@ install_binary() {
         echo "==> Installing local build: $local_path"
         install -m 755 "$local_path" "/usr/local/bin/${bin}"
     else
-        local arch
+        local arch tmp
         arch="$(uname -m)"
         local url="https://github.com/${REPO}/releases/latest/download/${bin}-linux-${arch}"
         echo "==> Downloading ${bin} for (${arch}) from GitHub Releases..."
-        curl -fsSL "$url" -o "/usr/local/bin/${bin}"
-        chmod 755 "/usr/local/bin/${bin}"
+        if ! curl -fsSL "$url" -o "$tmp"; then
+            rm -f "$tmp"
+            exit 1
+        fi
+        chmod 755 "$tmp"
+        mv -f "$tmp" "/usr/local/bin/${bin}"
     fi
 }
 
@@ -143,7 +147,8 @@ case "$MODE" in
     systemctl daemon-reload
 
     if grep -qE '^INTERFACE=.+' /etc/torii/.env; then
-        systemctl enable --now torii
+        systemctl enable torii
+        systemctl restart torii
         echo "==> Torii is enabled and running!"
     else
         systemctl enable torii
@@ -174,10 +179,12 @@ sidecar|shinshi)
         printf "%s\n" "$TOKEN" > /etc/shinshi/token
         chown root:shinshi /etc/shinshi/token
         chmod 640 /etc/shinshi/token
-        systemctl enable --now shinshi
+        systemctl enable shinshi
+        systemctl start shinshi
         echo "==> Shinshi is enabled and running!"
     elif [[ -f /etc/shinshi/token ]]; then
-        systemctl enable --now shinshi
+        systemctl enable shinshi
+        systemctl restart shinshi
         echo "==> Existing token found; Shinshi is enabled and running!"
     else
         systemctl enable shinshi
